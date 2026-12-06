@@ -1,40 +1,42 @@
-import importlib
-try:
-    requests = importlib.import_module("requests")
-except ImportError:
-    raise ImportError("requests module not found. Install with: pip install requests")
+"""Mawalking Radio Facebook bot.
 
-import time
-import os
+Checks AzuraCast every minute and posts to the Facebook Page:
+
+* LIVE DJ: as soon as a streamer goes live, post once per live session
+  with the DJ's name and their artwork.
+* PLAYLIST (AutoDJ): every POST_INTERVAL seconds, post the current song,
+  its album art and the playlist it came from. Listener requests are
+  labeled as such.
+"""
 import json
-from datetime import datetime
+import os
+import time
 
-AZURACAST_API = os.getenv("AZURACAST_API", "https://www.mawalkingradio.app/api/nowplaying/mawalking_radio")
+import requests
+
+AZURACAST_API = os.getenv(
+    "AZURACAST_API",
+    "https://www.mawalkingradio.app/api/nowplaying/mawalking_radio")
 FB_PAGE_ID = os.getenv("FB_PAGE_ID", "")
 FB_ACCESS_TOKEN = os.getenv("FB_ACCESS_TOKEN", "")
-POST_INTERVAL = 7200  # every 2 hours
+GRAPH_VERSION = os.getenv("GRAPH_API_VERSION", "v25.0")
+STREAM_URL = os.getenv("STREAM_URL", "https://bit.ly/42rrCnl")
+HASHTAGS = os.getenv("HASHTAGS", "#Rhumba")
 
-LAST_TRACK_FILE = "/tmp/last_track.txt"
+POST_INTERVAL = int(os.getenv("POST_INTERVAL", "7200"))   # playlist posts
+CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))   # live detection
+STATE_FILE = os.getenv("STATE_FILE", "/tmp/fb_bot_state.json")
+
+# Titles AzuraCast or DJ software send when there is no real track info.
+PLACEHOLDER_TITLES = {"", "live broadcast", "live", "unknown", "stream"}
 
 
 # ----------------------------------------
 # UTIL: SEND ERROR ALERT (email or WhatsApp)
 # ----------------------------------------
 def send_alert(message):
-    """
-    Add your Twilio or SendGrid credentials here.
-    This function is optional and safe if empty.
-    """
+    """Hook for Twilio/SendGrid alerts. Prints for now."""
     print("⚠️ ALERT:", message)
-    # Example Twilio WhatsApp hook (uncomment to enable):
-    #
-    # from twilio.rest import Client
-    # client = Client(os.getenv("TWILIO_SID"), os.getenv("TWILIO_TOKEN"))
-    # client.messages.create(
-    #     body=message,
-    #     from_="whatsapp:+14155238886",
-    #     to="whatsapp:+1XXXXXXXXXX"
-    # )
 
 
 # ----------------------------------------
@@ -52,89 +54,184 @@ def parse_song_info(song):
             raw_artist = raw_artist or parts[0].strip()
             raw_title = raw_title or " - ".join(parts[1:]).strip()
 
-    # Final fallback
     if not raw_title:
         raw_title = raw_text
-
     if not raw_artist:
         raw_artist = "Mawalking Radio Mix"
 
     return raw_title.strip(), raw_artist.strip()
 
 
+def has_real_track(title):
+    return title.strip().lower() not in PLACEHOLDER_TITLES
+
+
 # ----------------------------------------
 # FETCH NOW PLAYING
 # ----------------------------------------
+def parse_now_playing(data):
+    """Turn AzuraCast's now-playing JSON into the fields the bot needs."""
+    now = data.get("now_playing") or {}
+    song = now.get("song") or {}
+    live = data.get("live") or {}
+    title, artist = parse_song_info(song)
+    song_art = song.get("art") or now.get("art")
+
+    if live.get("is_live"):
+        mode = "live"
+    elif now.get("is_request"):
+        mode = "request"
+    else:
+        mode = "playlist"
+
+    return {
+        "mode": mode,
+        "title": title,
+        "artist": artist,
+        "song_art": song_art,
+        "playlist": (now.get("playlist") or "").strip(),
+        "streamer": ((live.get("streamer_name") or now.get("streamer")
+                      or "").strip() or "a special guest DJ"),
+        "live_art": live.get("art"),
+        "broadcast_start": live.get("broadcast_start"),
+    }
+
+
 def get_now_playing():
     try:
         r = requests.get(AZURACAST_API, timeout=12)
         r.raise_for_status()
-
-        data = r.json()[0] if isinstance(r.json(), list) else r.json()
-        now = data.get("now_playing", {})
-        song = now.get("song", {})
-
-        title, artist = parse_song_info(song)
-
-        album_art = (
-            song.get("art")
-            or now.get("art")
-        )
-
-        stream_url = "https://bit.ly/42rrCnl"
-
-        return title, artist, album_art, stream_url
-
+        payload = r.json()
+        data = payload[0] if isinstance(payload, list) else payload
+        return parse_now_playing(data)
     except Exception as e:
         send_alert(f"API ERROR: {e}")
-        return None, None, None, None
+        return None
 
 
 # ----------------------------------------
-# DUPLICATE PROTECTION (PERSISTENT)
+# CAPTIONS
 # ----------------------------------------
-def last_track_posted():
-    if os.path.exists(LAST_TRACK_FILE):
-        with open(LAST_TRACK_FILE, "r") as f:
-            return f.read().strip()
-    return None
+def build_live_post(np):
+    """Caption and image for a live DJ session."""
+    lines = [f"🔴 LIVE NOW on Mawalking Radio: {np['streamer']} "
+             f"is on the decks!"]
+    if has_real_track(np["title"]):
+        lines.append(f'🎵 Playing: "{np["title"]}" by {np["artist"]}')
+    lines.append(f"\n🎧 Tune in live: {STREAM_URL}\n@followers {HASHTAGS}")
+    image = np["live_art"] or np["song_art"]
+    return "\n".join(lines), image
 
 
-def save_last_track(track_id):
-    with open(LAST_TRACK_FILE, "w") as f:
-        f.write(track_id)
+def build_playlist_post(np):
+    """Caption and image for an AutoDJ/playlist or listener-request song."""
+    lines = [f'🎵 Now playing: "{np["title"]}" by {np["artist"]}']
+    if np["mode"] == "request":
+        lines.append("🙋 Listener request!")
+    elif np["playlist"]:
+        lines.append(f"📀 Playlist: {np['playlist']}")
+    lines.append(f"\n🎧 @followers {HASHTAGS} Listen live: {STREAM_URL}")
+    return "\n".join(lines), np["song_art"]
+
+
+# ----------------------------------------
+# STATE (survives loop iterations; /tmp resets on dyno restart)
+# ----------------------------------------
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f)
+    except OSError as e:
+        send_alert(f"Could not save state: {e}")
 
 
 # ----------------------------------------
 # FACEBOOK POST WITH RETRY
 # ----------------------------------------
-def post_to_facebook(message, album_art, stream_url, retries=3):
-    url = f"https://graph.facebook.com/{FB_PAGE_ID}/photos"
-
-    payload = {
-        "caption": f"{message}\n\n🎧 @followers #Rhumba Listen live: {stream_url}",
-        "url": album_art,
-        "access_token": FB_ACCESS_TOKEN
-    }
+def post_to_facebook(caption, image_url, retries=3):
+    """Photo post when there's an image, otherwise a text post with link."""
+    base = f"https://graph.facebook.com/{GRAPH_VERSION}/{FB_PAGE_ID}"
+    if image_url:
+        url = f"{base}/photos"
+        payload = {"caption": caption, "url": image_url}
+    else:
+        url = f"{base}/feed"
+        payload = {"message": caption, "link": STREAM_URL}
+    payload["access_token"] = FB_ACCESS_TOKEN
 
     for attempt in range(1, retries + 1):
         try:
-            response = requests.post(url, data=payload)
-            print(f"FB Response {attempt}: {response.status_code} {response.text}")
-
+            response = requests.post(url, data=payload, timeout=20)
+            print(f"FB Response {attempt}: {response.status_code} "
+                  f"{response.text}")
             if response.status_code == 200:
                 return True
-
-            # Rate limiting or auth errors should trigger alert
-            if response.status_code in [400, 403, 429]:
+            if response.status_code in (400, 401, 403):
+                # Bad token or bad request: retrying won't help.
                 send_alert(f"Facebook Error: {response.text}")
-
-        except Exception as e:
+                return False
+            if response.status_code == 429:
+                send_alert(f"Facebook rate limit: {response.text}")
+        except requests.RequestException as e:
             send_alert(f"Facebook POST EXCEPTION: {e}")
-
         time.sleep(attempt * 3)
-
     return False
+
+
+# ----------------------------------------
+# ONE CHECK
+# ----------------------------------------
+def run_once(state, now=None):
+    """Decide whether to post right now. Returns what was posted, if any."""
+    now = time.time() if now is None else now
+    np = get_now_playing()
+    if not np or not np["title"]:
+        print("⚠ No song detected, retrying later.")
+        return None
+
+    if np["mode"] == "live":
+        # One post per live session. broadcast_start identifies the
+        # session; fall back to the DJ name if AzuraCast doesn't send it.
+        session_id = f"{np['streamer']}|{np['broadcast_start'] or ''}"
+        if state.get("live_session") == session_id:
+            return None
+        caption, image = build_live_post(np)
+        if post_to_facebook(caption, image):
+            print(f"✅ Posted LIVE: {np['streamer']}")
+            state["live_session"] = session_id
+            state["last_post_time"] = now
+            save_state(state)
+            return "live"
+        print("❌ Failed to post live announcement.")
+        return None
+
+    # Back on the playlist: forget the finished live session.
+    state.pop("live_session", None)
+
+    if now - state.get("last_post_time", 0) < POST_INTERVAL:
+        return None
+    track_id = f"{np['artist']}|{np['title']}"
+    if track_id == state.get("last_track"):
+        print(f"⏳ Already posted this track: {track_id}")
+        return None
+
+    caption, image = build_playlist_post(np)
+    if post_to_facebook(caption, image):
+        print(f"✅ Posted {np['mode']}: {track_id}")
+        state["last_track"] = track_id
+        state["last_post_time"] = now
+        save_state(state)
+        return np["mode"]
+    print("❌ Failed to post to Facebook.")
+    return None
 
 
 # ----------------------------------------
@@ -142,33 +239,10 @@ def post_to_facebook(message, album_art, stream_url, retries=3):
 # ----------------------------------------
 def main():
     print("🚀 Mawalking Radio Facebook Bot Started")
-    
+    state = load_state()
     while True:
-        title, artist, album_art, stream_url = get_now_playing()
-
-        if not title:
-            print("⚠ No song detected, retrying later.")
-            time.sleep(POST_INTERVAL)
-            continue
-
-        # Create unique ID for dedupe
-        track_id = f"{artist}|{title}"
-
-        if track_id == last_track_posted():
-            print(f"⏳ Already posted this track: {track_id}")
-        else:
-            message = f'🎵 Now playing: "{title}" by {artist}'
-
-            posted = post_to_facebook(message, album_art, stream_url)
-
-            if posted:
-                print("✅ Successfully posted to Facebook!")
-                save_last_track(track_id)
-            else:
-                print("❌ Failed to post to Facebook.")
-
-        print(f"😴 Sleeping for {POST_INTERVAL / 3600} hours...\n")
-        time.sleep(POST_INTERVAL)
+        run_once(state)
+        time.sleep(CHECK_INTERVAL)
 
 
 if __name__ == "__main__":
