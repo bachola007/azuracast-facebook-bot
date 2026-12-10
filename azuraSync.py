@@ -22,6 +22,8 @@ FB_ACCESS_TOKEN = os.getenv("FB_ACCESS_TOKEN", "")
 GRAPH_VERSION = os.getenv("GRAPH_API_VERSION", "v25.0")
 STREAM_URL = os.getenv("STREAM_URL", "https://bit.ly/42rrCnl")
 HASHTAGS = os.getenv("HASHTAGS", "#Rhumba")
+# Optional image for live posts (e.g. a "LIVE" graphic or station logo).
+LIVE_IMAGE_URL = os.getenv("LIVE_IMAGE_URL", "")
 
 POST_INTERVAL = int(os.getenv("POST_INTERVAL", "7200"))   # playlist posts
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL", "60"))   # live detection
@@ -94,7 +96,27 @@ def parse_now_playing(data):
                       or "").strip() or "a special guest DJ"),
         "live_art": live.get("art"),
         "broadcast_start": live.get("broadcast_start"),
+        "dj_track": is_dj_track(now, song, live),
     }
+
+
+def is_dj_track(now, song, live):
+    """True only when the current track info came from the live DJ.
+
+    When a DJ connects, AzuraCast keeps reporting the last AutoDJ song for
+    a moment. That stale song still has a playlist name, or started before
+    the live broadcast began, so it is ignored.
+    """
+    if not live.get("is_live"):
+        return False
+    if (now.get("playlist") or "").strip():
+        return False
+    started = live.get("broadcast_start")
+    played_at = now.get("played_at")
+    if started and played_at and played_at < started:
+        return False
+    title = (song.get("title") or song.get("text") or "").strip()
+    return has_real_track(title)
 
 
 def get_now_playing():
@@ -116,10 +138,16 @@ def build_live_post(np):
     """Caption and image for a live DJ session."""
     lines = [f"🔴 LIVE NOW on Mawalking Radio: {np['streamer']} "
              f"is on the decks!"]
-    if has_real_track(np["title"]):
-        lines.append(f'🎵 Playing: "{np["title"]}" by {np["artist"]}')
+    if np["dj_track"]:
+        # Only track info the DJ's software sent, never the old playlist.
+        if np["artist"] and np["artist"] != "Mawalking Radio Mix":
+            lines.append(f'🎵 Playing: "{np["title"]}" by {np["artist"]}')
+        else:
+            lines.append(f'🎵 Playing: "{np["title"]}"')
     lines.append(f"\n🎧 Tune in live: {STREAM_URL}\n@followers {HASHTAGS}")
-    image = np["live_art"] or np["song_art"]
+    # DJ artwork, else the optional LIVE_IMAGE_URL; never the playlist's
+    # album art. With no image, post_to_facebook makes a text + link post.
+    image = np["live_art"] or LIVE_IMAGE_URL or None
     return "\n".join(lines), image
 
 
